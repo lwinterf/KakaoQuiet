@@ -1,0 +1,134 @@
+name: KakaoQuiet Android CI
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'KakaoQuiet-v0.3.zip'
+      - 'app/**'
+      - 'tests/**'
+      - '*.gradle'
+      - 'gradle.properties'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a signed APK release (requires existing signing key)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare source
+        shell: bash
+        run: |
+          if [[ ! -f app/build.gradle ]]; then
+            test -f KakaoQuiet-v0.3.zip || { echo 'Upload the original v0.3 ZIP or extracted project source first.'; exit 1; }
+            python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import shutil
+          root = Path.cwd()
+          with ZipFile("KakaoQuiet-v0.3.zip") as z:
+              for i in z.infolist():
+                  p = Path(i.filename)
+                  if i.is_dir():
+                      continue
+                  if p.is_absolute() or ".." in p.parts or not p.parts or p.parts[0] != "KakaoQuiet":
+                      raise ValueError("Unexpected ZIP path")
+                  rel = Path(*p.parts[1:])
+                  if rel.parts[0] not in {"app", "tests"} and str(rel) not in {"build.gradle", "settings.gradle", "gradle.properties", ".gitignore", "README.md"}:
+                      raise ValueError("Unexpected project file")
+                  target = root / rel
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with z.open(i) as src, target.open("wb") as out:
+                      shutil.copyfileobj(src, out)
+          PY
+          fi
+          test -f app/build.gradle
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Test classifier and update rules
+        shell: bash
+        run: |
+          mkdir -p /tmp/kq-tests
+          javac -encoding UTF-8 -d /tmp/kq-tests app/src/main/java/com/kakaoquiet/app/{Classifier,UpdateRules}.java tests/{ClassifierTest,UpdateAndBlockTest}.java
+          java -cp /tmp/kq-tests com.kakaoquiet.app.ClassifierTest
+          java -cp /tmp/kq-tests com.kakaoquiet.app.UpdateAndBlockTest
+      - name: Build debug APK
+        run: gradle --no-daemon assembleDebug
+      - name: Upload CI APK (not compatible with existing phone signing key)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-test-apk-not-for-updating
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-test-apk-not-for-updating
+          path: incoming
+      - name: Re-sign using existing app key, verify certificate and version
+        id: apk
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.KQ_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.KQ_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KQ_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KQ_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_B64 STORE_PASSWORD KEY_PASSWORD KEY_ALIAS; do
+            [[ -n "${!name}" ]] || { echo "Missing signing secret: $name"; exit 1; }
+          done
+          sdkmanager 'build-tools;35.0.0'
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          ks="$(mktemp)"
+          trap 'rm -f "$ks"' EXIT
+          chmod 600 "$ks"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$ks"
+          mkdir -p release
+          "$tools/apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out release/KakaoQuiet.apk incoming/app-debug.apk
+          "$tools/apksigner" verify --verbose --print-certs release/KakaoQuiet.apk > /tmp/kq-cert.txt
+          grep -Fq 'Signer #1 certificate SHA-256 digest: fca3fc83c4a649a3284c229288f3d27b4cf7842790fad6b8eaee2b71870c4110' /tmp/kq-cert.txt
+          badging=$("$tools/aapt" dump badging release/KakaoQuiet.apk | head -n 1)
+          version=$(printf '%s\n' "$badging" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          code=$(printf '%s\n' "$badging" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p")
+          [[ "$badging" == "package: name='com.kakaoquiet.app'"* ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$code" =~ ^[0-9]+$ && "$code" -ge 3 ]]
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Publish immutable version release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.apk.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo 'This version already exists. Bump versionCode and versionName before publishing.'
+            exit 1
+          fi
+          gh release create "$TAG" release/KakaoQuiet.apk --target "$GITHUB_SHA" --title "KakaoQuiet $TAG" --generate-notes
