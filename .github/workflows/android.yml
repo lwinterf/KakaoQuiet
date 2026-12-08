@@ -63,6 +63,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+      - uses: android-actions/setup-android@v3
       - name: Install Android SDK
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
       - name: Test classifier and update rules
@@ -93,6 +94,11 @@ jobs:
         with:
           name: ci-test-apk-not-for-updating
           path: incoming
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
       - name: Re-sign using existing app key, verify certificate and version
         id: apk
         shell: bash
@@ -115,8 +121,8 @@ jobs:
           mkdir -p release
           "$tools/apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out release/KakaoQuiet.apk incoming/app-debug.apk
           "$tools/apksigner" verify --verbose --print-certs release/KakaoQuiet.apk > /tmp/kq-cert.txt
-          grep -Fq 'Signer #1 certificate SHA-256 digest: fca3fc83c4a649a3284c229288f3d27b4cf7842790fad6b8eaee2b71870c4110' /tmp/kq-cert.txt
-          badging=$("$tools/aapt" dump badging release/KakaoQuiet.apk | head -n 1)
+          grep -Fq 'certificate SHA-256 digest: fca3fc83c4a649a3284c229288f3d27b4cf7842790fad6b8eaee2b71870c4110' /tmp/kq-cert.txt
+          badging=$("$tools/aapt" dump badging release/KakaoQuiet.apk | sed -n '1p')
           version=$(printf '%s\n' "$badging" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
           code=$(printf '%s\n' "$badging" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p")
           [[ "$badging" == "package: name='com.kakaoquiet.app'"* ]]
