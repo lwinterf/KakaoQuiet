@@ -63,9 +63,21 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
-      - uses: android-actions/setup-android@v3
       - name: Install Android SDK
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/android-sdk"
+          mkdir -p "$sdk/cmdline-tools"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cmdline-tools.zip" https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip
+          unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$sdk/cmdline-tools"
+          mv "$sdk/cmdline-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
+          sm="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail; yes | "$sm" --sdk_root="$sdk" --licenses > /dev/null; set -o pipefail
+          "$sm" --sdk_root="$sdk" 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
+          test -x "$sdk/build-tools/35.0.0/apksigner"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
       - name: Test classifier and update rules
         shell: bash
         run: |
@@ -98,7 +110,20 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
+      - name: Install Android build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/android-sdk"
+          mkdir -p "$sdk/cmdline-tools"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cmdline-tools.zip" https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip
+          unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$sdk/cmdline-tools"
+          mv "$sdk/cmdline-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
+          sm="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail; yes | "$sm" --sdk_root="$sdk" --licenses > /dev/null; set -o pipefail
+          "$sm" --sdk_root="$sdk" 'build-tools;35.0.0' > /dev/null
+          test -x "$sdk/build-tools/35.0.0/apksigner"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
       - name: Re-sign using existing app key, verify certificate and version
         id: apk
         shell: bash
@@ -112,7 +137,6 @@ jobs:
           for name in KEYSTORE_B64 STORE_PASSWORD KEY_PASSWORD KEY_ALIAS; do
             [[ -n "${!name}" ]] || { echo "Missing signing secret: $name"; exit 1; }
           done
-          sdkmanager 'build-tools;35.0.0'
           tools="$ANDROID_HOME/build-tools/35.0.0"
           ks="$(mktemp)"
           trap 'rm -f "$ks"' EXIT
